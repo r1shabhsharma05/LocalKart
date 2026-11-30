@@ -23,13 +23,20 @@ let mongo;
 let mongoDbPath;
 let app;
 const sentCodes = [];
+const sentEmails = [];
 const realFetch = global.fetch;
 
 const captureBrevoCode = async (url, options) => {
   if (String(url).includes('api.brevo.com')) {
     const body = JSON.parse(options.body);
-    const match = /(\d{6})/.exec(body.textContent || '');
-    if (match) sentCodes.push(match[1]);
+    sentEmails.push({ to: body.to?.[0]?.email, subject: body.subject, text: body.textContent });
+    // Only OTP mail carries a code: a chat-alert body holds ObjectIds
+    // and user text, which could contain a stray 6-digit run that would
+    // poison the code the register helper reads back.
+    if (/verification code|password/i.test(body.subject || '')) {
+      const match = /(\d{6})/.exec(body.textContent || '');
+      if (match) sentCodes.push(match[1]);
+    }
     return { ok: true, status: 201, text: async () => '{}', json: async () => ({}) };
   }
   return realFetch(url, options);
@@ -569,6 +576,77 @@ describe('realtime messages', () => {
       expect(String(event.reader)).toBe(seller.user.id);
     } finally {
       buyerSocket.disconnect();
+    }
+  }, 15000);
+
+  const messageAlerts = () => sentEmails.filter((email) => email.subject === 'New message on LocalKart');
+
+  it('emails the offline receiver once per unread conversation', async () => {
+    // The read-receipt test above left the seller with nothing unread,
+    // and no socket is connected now, so the seller is offline.
+    const marked = await seller.agent.post('/api/messages/read')
+      .set('X-CSRF-Token', seller.csrfToken)
+      .send({ product: productId, with: buyer.user.id });
+    expect(marked.status).toBe(200);
+    const before = messageAlerts().length;
+
+    const first = await buyer.agent.post('/api/messages')
+      .set('X-CSRF-Token', buyer.csrfToken)
+      .send({ receiver: seller.user.id, product: productId, content: 'Email alert hello, is the book still there?' });
+    expect(first.status).toBe(201);
+    expect(messageAlerts().length).toBe(before + 1);
+    const alert = messageAlerts()[messageAlerts().length - 1];
+    expect(alert.to).toBe('rt-seller@localkart.test');
+    expect(alert.text).toContain('Email alert hello');
+    expect(alert.text).toContain(`/messages/${productId}/${buyer.user.id}`);
+
+    // A second message while the first is still unread earns no second email.
+    const second = await buyer.agent.post('/api/messages')
+      .set('X-CSRF-Token', buyer.csrfToken)
+      .send({ receiver: seller.user.id, product: productId, content: 'Second message, still unread' });
+    expect(second.status).toBe(201);
+    expect(messageAlerts().length).toBe(before + 1);
+  }, 15000);
+
+  it('does not email when the receiver is online', async () => {
+    const marked = await seller.agent.post('/api/messages/read')
+      .set('X-CSRF-Token', seller.csrfToken)
+      .send({ product: productId, with: buyer.user.id });
+    expect(marked.status).toBe(200);
+    const before = messageAlerts().length;
+    const sellerSocket = ioClient(socketUrl, {
+      reconnection: false,
+      extraHeaders: { Cookie: seller.cookie },
+    });
+    try {
+      await waitFor(sellerSocket, 'connect');
+      const sent = await buyer.agent.post('/api/messages')
+        .set('X-CSRF-Token', buyer.csrfToken)
+        .send({ receiver: seller.user.id, product: productId, content: 'Online, no email needed' });
+      expect(sent.status).toBe(201);
+      expect(messageAlerts().length).toBe(before);
+    } finally {
+      sellerSocket.disconnect();
+    }
+  }, 15000);
+
+  it('still returns 201 when the email send fails', async () => {
+    const marked = await seller.agent.post('/api/messages/read')
+      .set('X-CSRF-Token', seller.csrfToken)
+      .send({ product: productId, with: buyer.user.id });
+    expect(marked.status).toBe(200);
+    const failingFetch = async (url, options) => {
+      if (String(url).includes('api.brevo.com')) throw new Error('Brevo is down');
+      return realFetch(url, options);
+    };
+    global.fetch = failingFetch;
+    try {
+      const sent = await buyer.agent.post('/api/messages')
+        .set('X-CSRF-Token', buyer.csrfToken)
+        .send({ receiver: seller.user.id, product: productId, content: 'Brevo is down, message must still send' });
+      expect(sent.status).toBe(201);
+    } finally {
+      global.fetch = captureBrevoCode;
     }
   }, 15000);
 });

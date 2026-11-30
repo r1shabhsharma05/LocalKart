@@ -1,8 +1,10 @@
 const Message = require('../models/Message');
 const Product = require('../models/Product');
+const User = require('../models/User');
 const mongoose = require('mongoose');
 
 const { sameCampus } = require('../utils/campus');
+const { sendEmailViaBrevo } = require('../utils/email');
 const { cloudinary, hasCloudinaryConfig } = require('../config/cloudinary');
 
 // Only URLs this server's own chat-upload endpoint can produce: the
@@ -58,6 +60,42 @@ const validateNewMessage = (body) => {
   if (text.length > 2000) return { error: 'Messages must be 2,000 characters or fewer' };
   if (hasImage && !isAllowedChatImageUrl(image)) return { error: 'Photos must be uploaded through the chat first' };
   return { text, hasImage };
+};
+
+// One email per unread conversation, only while the receiver is offline.
+// Fail-open by design: any failure here is logged and swallowed — the
+// message itself is already created, so the send must still return 201.
+const notifyReceiverByEmail = async (io, { senderName, senderId, receiverId, productId, listingTitle, text, hasImage }) => {
+  try {
+    // Online receivers already got the message over the socket.
+    const room = io ? io.sockets.adapter.rooms.get(`user:${receiverId}`) : undefined;
+    if (room && room.size > 0) return false;
+    // First unread message in this conversation only: after this insert,
+    // exactly one unread message from this sender means nothing earlier
+    // was waiting, so this is the one email the conversation earns.
+    const unread = await Message.countDocuments({
+      product: new mongoose.Types.ObjectId(productId),
+      sender: new mongoose.Types.ObjectId(senderId),
+      receiver: new mongoose.Types.ObjectId(receiverId),
+      read: false,
+    });
+    if (unread !== 1) return false;
+    const receiver = await User.findById(receiverId).select('email');
+    if (!receiver || !receiver.email) return false;
+    const frontendOrigin = (process.env.FRONTEND_URL || '').split(',')[0].trim();
+    const chatPath = `/messages/${productId}/${senderId}`;
+    const chatLink = frontendOrigin ? `${frontendOrigin.replace(/\/$/, '')}${chatPath}` : chatPath;
+    const snippet = text ? `"${text.slice(0, 100)}"` : 'They sent you a photo.';
+    await sendEmailViaBrevo({
+      to: receiver.email,
+      subject: 'New message on LocalKart',
+      text: `${senderName} sent you a message about "${listingTitle}" on LocalKart.\n\n${snippet}\n\nOpen the chat: ${chatLink}`,
+    });
+    return true;
+  } catch (error) {
+    console.error('Message email alert failed (message itself was sent):', error.message);
+    return false;
+  }
 };
 
 const sendMessage = async (req, res) => {
@@ -117,6 +155,18 @@ const sendMessage = async (req, res) => {
       io.to(`user:${receiver}`).emit('message:new', populatedMessage);
       io.to(`user:${req.user._id}`).emit('message:new', populatedMessage);
     }
+
+    // Email alert for an offline receiver — one per unread conversation,
+    // fail-open: a Brevo failure never breaks the send.
+    await notifyReceiverByEmail(io, {
+      senderName: populatedMessage.sender.name,
+      senderId,
+      receiverId: receiver,
+      productId: product,
+      listingTitle: listing.title,
+      text,
+      hasImage,
+    });
 
     res.status(201).json({ message: 'Message sent successfully', data: populatedMessage });
   } catch (error) {

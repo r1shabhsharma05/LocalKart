@@ -20,10 +20,12 @@
     "jsonwebtoken": "^9.0.2",
     "mongoose": "^8.7.2",
     "multer": "^1.4.5-lts.1",
-    "nodemailer": "^10.1.7"
+    "nodemailer": "^10.1.7",
+    "socket.io": "^4.8.4"
   },
   "devDependencies": {
     "mongodb-memory-server": "^11.3.0",
+    "socket.io-client": "^4.8.4",
     "supertest": "^7.3.2",
     "vitest": "^5.1.0"
   }

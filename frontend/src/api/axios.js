@@ -8,7 +8,7 @@ const localApiUrl = isLocalHost
     : `${window.location.protocol}//${window.location.hostname}:${backendPort}/api`
   : '/api';
 const API_URL = import.meta.env.VITE_API_URL || localApiUrl;
-const API_ORIGIN = API_URL.replace(/\/api\/?$/, '');
+export const API_ORIGIN = API_URL.replace(/\/api\/?$/, '');
 let csrfToken = null;
 let csrfTokenPromise = null;
 

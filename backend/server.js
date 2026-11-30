@@ -7,8 +7,10 @@ const path = require('path');
 const { pathToFileURL } = require('url');
 const app = require('./app');
 const connectDB = require('./config/db');
+const { createSocketServer } = require('./socket');
 
 const server = http.createServer(app);
+app.set('socketIo', createSocketServer(server));
 const PORT = process.env.PORT || 6002;
 
 async function startServer() {

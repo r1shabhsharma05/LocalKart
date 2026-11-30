@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import api from '../api/axios';
+import { getSocket } from '../api/socket';
 import { useAuth } from '../context/AuthContext';
 
 const getId = (value) => String(value?._id || value?.id || value || '');
@@ -15,6 +16,9 @@ export default function MessagesPage() {
   const [loading, setLoading] = useState(true);
   const [productLoading, setProductLoading] = useState(Boolean(productId));
   const [sending, setSending] = useState(false);
+  // Live while the socket is connected; the 5s poll below is only the
+  // fallback for when the socket drops, until it reconnects.
+  const [socketLive, setSocketLive] = useState(false);
 
   const loadMessages = useCallback(async () => {
     try {
@@ -49,13 +53,54 @@ export default function MessagesPage() {
     };
     loadProduct();
     loadMessages();
+    // Live updates replace polling while the socket is up; poll only as
+    // a fallback while disconnected, until it reconnects.
+    if (socketLive) {
+      return () => {
+        isCurrent = false;
+      };
+    }
     const timer = window.setInterval(loadMessages, 5000);
 
     return () => {
       isCurrent = false;
       window.clearInterval(timer);
     };
-  }, [productId, loadMessages, user?.college]);
+  }, [productId, loadMessages, user?.college, socketLive]);
+
+  useEffect(() => {
+    if (!user) return undefined;
+    const socket = getSocket();
+    const onMessage = (incoming) => {
+      // Conversation list: any new message means a reload.
+      if (!productId) {
+        loadMessages();
+        return;
+      }
+      // Open chat: only messages for this listing, deduped by id — the
+      // sender's own POST response already appended their message.
+      if (getId(incoming.product) !== productId) return;
+      setMessages((current) => (
+        current.some((message) => getId(message) === getId(incoming))
+          ? current
+          : [...current, incoming]
+      ));
+    };
+    const onConnect = () => {
+      setSocketLive(true);
+      loadMessages();
+    };
+    const onDisconnect = () => setSocketLive(false);
+    socket.on('message:new', onMessage);
+    socket.on('connect', onConnect);
+    socket.on('disconnect', onDisconnect);
+    if (socket.connected) setSocketLive(true);
+    return () => {
+      socket.off('message:new', onMessage);
+      socket.off('connect', onConnect);
+      socket.off('disconnect', onDisconnect);
+    };
+  }, [productId, user, loadMessages]);
 
   const conversations = useMemo(() => {
     const grouped = new Map();

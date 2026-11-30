@@ -6,8 +6,10 @@ import request from 'supertest';
 import mongoose from 'mongoose';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import { mkdtemp, rm } from 'node:fs/promises';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { io as ioClient } from 'socket.io-client';
 
 process.env.JWT_SECRET = 'test-secret-that-is-at-least-32-bytes-long!';
 process.env.BREVO_API_KEY = 'test-brevo-key';
@@ -269,4 +271,76 @@ describe('error handling', () => {
     expect(res.body.message).toBe('Invalid product id');
     expect(JSON.stringify(res.body)).not.toContain('at ');
   });
+});
+
+describe('realtime messages', () => {
+  let httpServer;
+  let socketUrl;
+  let createSocketServer;
+
+  beforeAll(async () => {
+    ({ createSocketServer } = await import('../socket'));
+    httpServer = http.createServer(app);
+    app.set('socketIo', createSocketServer(httpServer));
+    await new Promise((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+    socketUrl = `http://127.0.0.1:${httpServer.address().port}`;
+  });
+
+  afterAll(async () => {
+    await new Promise((resolve) => httpServer.close(resolve));
+  });
+
+  // Registers a user and returns the agent plus its raw session cookie,
+  // which a socket.io-client passes on the handshake like a browser would.
+  const connectAs = async (email) => {
+    const { agent, csrfToken } = await agentFor();
+    const reg = await agent.post('/api/auth/register')
+      .set('X-CSRF-Token', csrfToken)
+      .send({ name: 'Realtime User', email, password: 'Password@123', college: 'GLA University' });
+    expect(reg.status).toBe(200);
+    const code = sentCodes[sentCodes.length - 1];
+    const verified = await agent.post('/api/auth/verify-email')
+      .set('X-CSRF-Token', csrfToken)
+      .send({ email, code });
+    expect(verified.status).toBe(201);
+    const cookie = (verified.headers['set-cookie'] || []).map((part) => part.split(';')[0]).join('; ');
+    expect(cookie).toContain('lk_session=');
+    return { agent, csrfToken, cookie, user: verified.body.user };
+  };
+
+  const waitFor = (socket, event, timeoutMs = 5000) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`no ${event} within ${timeoutMs}ms`)), timeoutMs);
+    socket.once(event, (payload) => {
+      clearTimeout(timer);
+      resolve(payload);
+    });
+  });
+
+  it('rejects a socket handshake with no session cookie', async () => {
+    const socket = ioClient(socketUrl, { reconnection: false });
+    const error = await waitFor(socket, 'connect_error');
+    expect(error.message).toMatch(/unauthorized/i);
+    socket.disconnect();
+  }, 15000);
+
+  it('delivers a new message to the receiver socket the moment it is sent', async () => {
+    const seller = await connectAs('rt-seller@localkart.test');
+    const buyer = await connectAs('rt-buyer@localkart.test');
+    const [productId] = await seedProducts(seller.agent, seller.csrfToken, seller.user, 1);
+    const listing = await request(app).get(`/api/products/${productId}`);
+    const sellerSocket = ioClient(socketUrl, {
+      reconnection: false,
+      extraHeaders: { Cookie: seller.cookie },
+    });
+    await waitFor(sellerSocket, 'connect');
+    const delivered = waitFor(sellerSocket, 'message:new');
+    const res = await buyer.agent.post('/api/messages')
+      .set('X-CSRF-Token', buyer.csrfToken)
+      .send({ receiver: listing.body.seller._id, product: productId, content: 'Realtime hello' });
+    expect(res.status).toBe(201);
+    const message = await delivered;
+    expect(message.content).toBe('Realtime hello');
+    expect(String(message.product?._id || message.product)).toBe(productId);
+    sellerSocket.disconnect();
+  }, 15000);
 });

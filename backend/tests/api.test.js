@@ -347,6 +347,54 @@ describe('messages', () => {
     const res = await request(app).get('/api/messages/unread-count');
     expect(res.status).toBe(401);
   });
+
+  it('paginates a conversation: newest 50 first, older pages via before, hasMore in the header', async () => {
+    // Seed straight through the model — 55 HTTP sends would only
+    // re-test sendMessage, which already has its own tests.
+    const Message = mongoose.model('Message');
+    const seeded = [];
+    for (let i = 0; i < 55; i += 1) {
+      seeded.push({ sender: buyer.id, receiver: sellerId, product: productId, content: `Paged message ${i}` });
+    }
+    await Message.create(seeded);
+    const total = await Message.countDocuments({ product: productId });
+    expect(total).toBeGreaterThanOrEqual(55);
+
+    // Default page: newest 50 in display order, hasMore true.
+    const page1 = await buyerCtx.agent.get(`/api/messages?product=${productId}&with=${sellerId}`);
+    expect(page1.status).toBe(200);
+    expect(Array.isArray(page1.body)).toBe(true);
+    expect(page1.body).toHaveLength(50);
+    expect(page1.headers['x-has-more']).toBe('true');
+    expect(page1.body[page1.body.length - 1].content).toBe('Paged message 54');
+    expect(new Date(page1.body[0].createdAt) <= new Date(page1.body[49].createdAt)).toBe(true);
+
+    // Second page: only messages older than the first page's oldest.
+    const page1Ids = page1.body.map((message) => message._id);
+    const page2 = await buyerCtx.agent.get(`/api/messages?product=${productId}&with=${sellerId}&before=${page1Ids[0]}`);
+    expect(page2.status).toBe(200);
+    expect(page2.headers['x-has-more']).toBe('false');
+    expect(page2.body.length).toBe(total - 50);
+    expect(page2.body.some((message) => page1Ids.includes(message._id))).toBe(false);
+
+    // Explicit small limit: newest 2, hasMore true.
+    const small = await buyerCtx.agent.get(`/api/messages?product=${productId}&with=${sellerId}&limit=2`);
+    expect(small.status).toBe(200);
+    expect(small.body).toHaveLength(2);
+    expect(small.headers['x-has-more']).toBe('true');
+    expect(small.body[1].content).toBe('Paged message 54');
+  });
+
+  it('rejects invalid pagination params with 400', async () => {
+    const badLimit = await buyerCtx.agent.get(`/api/messages?product=${productId}&limit=0`);
+    expect(badLimit.status).toBe(400);
+    const hugeLimit = await buyerCtx.agent.get(`/api/messages?product=${productId}&limit=101`);
+    expect(hugeLimit.status).toBe(400);
+    const nanLimit = await buyerCtx.agent.get(`/api/messages?product=${productId}&limit=abc`);
+    expect(nanLimit.status).toBe(400);
+    const badBefore = await buyerCtx.agent.get(`/api/messages?product=${productId}&before=not-an-id`);
+    expect(badBefore.status).toBe(400);
+  });
 });
 
 describe('error handling', () => {

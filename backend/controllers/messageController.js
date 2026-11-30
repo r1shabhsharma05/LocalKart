@@ -98,13 +98,43 @@ const getMessages = async (req, res) => {
       }];
     }
 
-    const messages = await Message.find(filter)
+    // Cursor pagination: `limit` (default 50, max 100) + `before` (a
+    // message _id — only older messages come back). The body stays a
+    // plain array so existing callers keep working; hasMore rides in
+    // the X-Has-More header. One extra row decides hasMore, so no
+    // second count query is needed.
+    let limit = 50;
+    if (req.query.limit !== undefined) {
+      limit = Number(req.query.limit);
+      if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+        return res.status(400).json({ message: 'Limit must be between 1 and 100' });
+      }
+    }
+    let beforeId = null;
+    if (req.query.before) {
+      if (!mongoose.isValidObjectId(req.query.before)) {
+        return res.status(400).json({ message: 'Invalid before cursor' });
+      }
+      // Cast after validation: the raw query value never reaches a
+      // filter, so an operator object cannot be smuggled in.
+      beforeId = new mongoose.Types.ObjectId(req.query.before);
+    }
+    const pageFilter = beforeId ? { ...filter, _id: { $lt: beforeId } } : filter;
+
+    // Newest-first from the DB (ObjectIds grow with insertion order),
+    // then reversed back to display order.
+    const rows = await Message.find(pageFilter)
       .populate('sender', 'name')
       .populate('receiver', 'name')
       .populate('product', 'title price images status seller')
-      .sort({ createdAt: 1 });
+      .sort({ _id: -1 })
+      .limit(limit + 1);
+    const hasMore = rows.length > limit;
+    const page = hasMore ? rows.slice(0, limit) : rows;
+    page.reverse();
 
-    res.status(200).json(messages);
+    res.set('X-Has-More', hasMore ? 'true' : 'false');
+    res.status(200).json(page);
   } catch (error) {
     res.status(error.name === 'CastError' ? 400 : 500).json({
       message: error.name === 'CastError' ? 'Invalid product id' : 'Error fetching messages',

@@ -19,13 +19,35 @@ export default function MessagesPage() {
   // Live while the socket is connected; the 5s poll below is only the
   // fallback for when the socket drops, until it reconnects.
   const [socketLive, setSocketLive] = useState(false);
+  // Pagination: the chat opens on the newest 50; older pages load on
+  // demand with "Load older messages".
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const chatRef = useRef(null);
 
+  // Refreshes (poll fallback / reconnect / after sending) merge into
+  // what is already on screen instead of wiping loaded older pages;
+  // switching conversations replaces the list.
+  const loadedKeyRef = useRef('');
   const loadMessages = useCallback(async () => {
     try {
       const response = await api.get('/messages', {
         params: productId ? { product: productId, ...(otherUserId ? { with: otherUserId } : {}) } : undefined,
       });
-      setMessages(response.data);
+      const key = productId ? `${productId}:${otherUserId || ''}` : 'list';
+      const replace = loadedKeyRef.current !== key;
+      loadedKeyRef.current = key;
+      if (replace) {
+        setMessages(response.data);
+        setHasMore(response.headers['x-has-more'] === 'true');
+      } else {
+        setMessages((current) => {
+          const seen = new Set(current.map((message) => getId(message)));
+          const merged = [...current, ...response.data.filter((message) => !seen.has(getId(message)))];
+          merged.sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+          return merged;
+        });
+      }
       setError('');
     } catch (requestError) {
       setError(requestError.response?.data?.message || 'Could not load your messages.');
@@ -33,6 +55,32 @@ export default function MessagesPage() {
       setLoading(false);
     }
   }, [productId, otherUserId]);
+
+  const loadOlder = useCallback(async () => {
+    if (loadingOlder || !hasMore || !messages.length) return;
+    const container = chatRef.current;
+    const prevHeight = container?.scrollHeight || 0;
+    const prevTop = container?.scrollTop || 0;
+    setLoadingOlder(true);
+    try {
+      const response = await api.get('/messages', {
+        params: { product: productId, ...(otherUserId ? { with: otherUserId } : {}), before: getId(messages[0]) },
+      });
+      const older = response.data.filter((message) => !messages.some((current) => getId(current) === getId(message)));
+      setMessages((current) => [...older, ...current]);
+      setHasMore(response.headers['x-has-more'] === 'true');
+      setError('');
+      // Prepending shifts everything down — put the scroll back where
+      // the user was looking.
+      requestAnimationFrame(() => {
+        if (container) container.scrollTop = container.scrollHeight - prevHeight + prevTop;
+      });
+    } catch (requestError) {
+      setError(requestError.response?.data?.message || 'Could not load older messages.');
+    } finally {
+      setLoadingOlder(false);
+    }
+  }, [loadingOlder, hasMore, messages, productId, otherUserId]);
 
   useEffect(() => {
     let isCurrent = true;
@@ -230,7 +278,12 @@ export default function MessagesPage() {
 
       {error && <p className="form-message error-message">{error}</p>}
       <div className="chat-panel">
-        <div className="chat-messages" aria-live="polite">
+        <div className="chat-messages" aria-live="polite" ref={chatRef}>
+          {productId && hasMore && (
+            <button type="button" className="btn btn-light load-older" onClick={loadOlder} disabled={loadingOlder}>
+              {loadingOlder ? 'Loading…' : 'Load older messages'}
+            </button>
+          )}
           {messages.map((message) => {
             const isMine = getId(message.sender) === currentUserId;
             return (

@@ -1991,6 +1991,10 @@ a {
   color: #2563eb;
 }
 
+.load-older {
+  align-self: center;
+}
+
 .unread-badge {
   margin-left: 8px;
   min-width: 20px;

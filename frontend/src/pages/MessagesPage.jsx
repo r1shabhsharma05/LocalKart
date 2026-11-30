@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import api from '../api/axios';
+import api, { getAssetUrl } from '../api/axios';
 import { getSocket } from '../api/socket';
 import { useAuth } from '../context/AuthContext';
 
@@ -16,6 +16,11 @@ export default function MessagesPage() {
   const [loading, setLoading] = useState(true);
   const [productLoading, setProductLoading] = useState(Boolean(productId));
   const [sending, setSending] = useState(false);
+  // Photo share: one image per message, uploaded first, then sent as a
+  // URL the server produced (never a raw user-supplied link).
+  const [imageFile, setImageFile] = useState(null);
+  const [imagePreview, setImagePreview] = useState('');
+  const imageInputRef = useRef(null);
   // Live while the socket is connected; the 5s poll below is only the
   // fallback for when the socket drops, until it reconnects.
   const [socketLive, setSocketLive] = useState(false);
@@ -204,6 +209,28 @@ export default function MessagesPage() {
     return undefined;
   }, [messages, productId, otherId, currentUserId]);
 
+  // Photo picked for the next message: same rules as the server
+  // (JPG/PNG/WEBP, 5 MB) so a bad file fails here, before any upload.
+  const handleImageSelect = (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type) || file.size > 5 * 1024 * 1024) {
+      setError('Photos must be JPG, PNG, or WEBP and 5 MB or smaller.');
+      return;
+    }
+    if (imagePreview) window.URL.revokeObjectURL(imagePreview);
+    setImageFile(file);
+    setImagePreview(window.URL.createObjectURL(file));
+    setError('');
+  };
+
+  const clearImage = () => {
+    if (imagePreview) window.URL.revokeObjectURL(imagePreview);
+    setImageFile(null);
+    setImagePreview('');
+  };
+
   const handleSubmit = async (event) => {
     event.preventDefault();
     const sellerId = getId(product?.seller);
@@ -215,18 +242,31 @@ export default function MessagesPage() {
           : getId(previousMessage.sender)
         : '')
       : sellerId);
-    if (!content.trim() || !receiverId || sending) return;
+    if ((!content.trim() && !imageFile) || !receiverId || sending) return;
 
     setSending(true);
     setError('');
     try {
+      // A photo goes up first; the message then carries only the URL
+      // the server just returned for it.
+      let imageUrl;
+      if (imageFile) {
+        const formData = new FormData();
+        formData.append('image', imageFile);
+        const uploaded = await api.post('/messages/upload', formData, {
+          headers: { 'Content-Type': 'multipart/form-data' },
+        });
+        imageUrl = uploaded.data.url;
+      }
       const response = await api.post('/messages', {
         receiver: receiverId,
         product: productId,
-        content: content.trim(),
+        content: content.trim() || undefined,
+        image: imageUrl,
       });
       setMessages((current) => [...current, response.data.data]);
       setContent('');
+      clearImage();
       await loadMessages();
     } catch (requestError) {
       setError(requestError.response?.data?.message || 'Message could not be sent. Please try again.');
@@ -252,7 +292,7 @@ export default function MessagesPage() {
                 <div className="conversation-avatar">{(person?.name || 'S').charAt(0).toUpperCase()}</div>
                 <div className="conversation-copy">
                   <strong>{listing.title}</strong>
-                  <span>{person?.name || 'Campus student'} · {latest.content}</span>
+                  <span>{person?.name || 'Campus student'} · {latest.image && !latest.content ? 'Photo' : latest.content}</span>
                 </div>
                 <time>{new Date(latest.createdAt).toLocaleDateString()}</time>
               </Link>
@@ -289,7 +329,12 @@ export default function MessagesPage() {
             return (
               <div className={`chat-message${isMine ? ' mine' : ''}`} key={message._id}>
                 <span>{isMine ? 'You' : message.sender?.name || 'Campus student'}</span>
-                <p>{message.content}</p>
+                {message.image && (
+                  <a href={getAssetUrl(message.image)} target="_blank" rel="noreferrer">
+                    <img src={getAssetUrl(message.image)} alt="Photo shared in chat" className="chat-image" />
+                  </a>
+                )}
+                {message.content ? <p>{message.content}</p> : null}
                 <time>
                   {new Date(message.createdAt).toLocaleString()}
                   {isMine && (
@@ -306,6 +351,23 @@ export default function MessagesPage() {
 
         {product && product.status === 'active' && canReply ? (
           <form className="chat-compose" onSubmit={handleSubmit}>
+            <input
+              ref={imageInputRef}
+              type="file"
+              accept="image/jpeg,image/png,image/webp"
+              onChange={handleImageSelect}
+              aria-label="Attach a photo"
+              hidden
+            />
+            <button className="btn btn-light" type="button" onClick={() => imageInputRef.current?.click()} disabled={sending}>
+              Add photo
+            </button>
+            {imagePreview && (
+              <span className="chat-image-preview">
+                <img src={imagePreview} alt="Photo to send" />
+                <button type="button" onClick={clearImage} aria-label="Remove photo">×</button>
+              </span>
+            )}
             <textarea
               aria-label="Write your message"
               rows="2"
@@ -313,9 +375,8 @@ export default function MessagesPage() {
               placeholder="Ask a question or arrange a meetup…"
               value={content}
               onChange={(event) => setContent(event.target.value)}
-              required
             />
-            <button className="btn btn-primary" type="submit" disabled={sending || !content.trim()}>
+            <button className="btn btn-primary" type="submit" disabled={sending || (!content.trim() && !imageFile)}>
               {sending ? 'Sending…' : 'Send message'}
             </button>
           </form>

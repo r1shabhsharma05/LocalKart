@@ -3,17 +3,63 @@ const Product = require('../models/Product');
 const mongoose = require('mongoose');
 
 const { sameCampus } = require('../utils/campus');
+const { cloudinary, hasCloudinaryConfig } = require('../config/cloudinary');
+
+// Only URLs this server's own chat-upload endpoint can produce: the
+// local /uploads fallback (a hex filename with a real image extension),
+// or this Cloudinary cloud's image URLs. A raw user-supplied URL is
+// never trusted as a message image — it could point anywhere.
+const isAllowedChatImageUrl = (value) => {
+  if (typeof value !== 'string' || !value) return false;
+  if (/^\/uploads\/[0-9a-f]{32}\.(jpg|png|webp)$/.test(value)) return true;
+  const cloudName = process.env.CLOUDINARY_CLOUD_NAME;
+  if (!cloudName) return false;
+  return value.startsWith(`https://res.cloudinary.com/${cloudName}/image/upload/`);
+};
+
+// POST /api/messages/upload — one chat photo, same rules as listing
+// photos: the shared multer config (images only, 5 MB) plus the
+// magic-byte check in validateUploadedImages. Mirrors the product
+// flow: Cloudinary first (folder localkart/messages), local /uploads
+// URL kept when Cloudinary is down or unconfigured.
+const uploadChatImage = async (req, res) => {
+  try {
+    // upload.array('image', 1) + validateUploadedImages: req.files holds
+    // the one validated file (magic-byte checked, real extension set).
+    const file = (req.files || [])[0];
+    if (!file) return res.status(400).json({ message: 'An image file is required' });
+    let url = `/uploads/${encodeURIComponent(file.filename)}`;
+    if (hasCloudinaryConfig) {
+      try {
+        const result = await cloudinary.uploader.upload(file.path, { folder: 'localkart/messages' });
+        url = result.secure_url;
+      } catch (error) {
+        console.error('Cloudinary upload failed; retaining the local image:', error.message);
+      }
+    }
+    res.status(201).json({ url });
+  } catch (error) {
+    console.error('Chat image upload failed:', error);
+    res.status(500).json({ message: 'Image upload failed' });
+  }
+};
 
 const sendMessage = async (req, res) => {
   try {
-    const { receiver, product, content } = req.body;
+    const { receiver, product, content, image } = req.body;
+    const text = typeof content === 'string' ? content.trim() : '';
+    const hasImage = typeof image === 'string' && image.trim().length > 0;
 
-    if (!mongoose.isValidObjectId(receiver) || !mongoose.isValidObjectId(product) || typeof content !== 'string' || !content.trim()) {
-      return res.status(400).json({ message: 'Receiver, product and a message are required' });
+    if (!mongoose.isValidObjectId(receiver) || !mongoose.isValidObjectId(product) || (!text && !hasImage)) {
+      return res.status(400).json({ message: 'Receiver, product and a message or photo are required' });
     }
 
-    if (content.trim().length > 2000) {
+    if (text.length > 2000) {
       return res.status(400).json({ message: 'Messages must be 2,000 characters or fewer' });
+    }
+
+    if (hasImage && !isAllowedChatImageUrl(image)) {
+      return res.status(400).json({ message: 'Photos must be uploaded through the chat first' });
     }
 
     const listing = await Product.findById(product);
@@ -48,7 +94,8 @@ const sendMessage = async (req, res) => {
       sender: req.user._id,
       receiver,
       product,
-      content: content.trim(),
+      content: text || undefined,
+      image: hasImage ? image : undefined,
     });
 
     const populatedMessage = await messageRecord.populate([
@@ -218,4 +265,5 @@ module.exports = {
   getMessages,
   markMessagesRead,
   getUnreadCount,
+  uploadChatImage,
 };

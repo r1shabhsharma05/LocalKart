@@ -395,6 +395,64 @@ describe('messages', () => {
     const badBefore = await buyerCtx.agent.get(`/api/messages?product=${productId}&before=not-an-id`);
     expect(badBefore.status).toBe(400);
   });
+
+  it('shares photos in chat: upload, image-only and text+photo sends, and rejects bad input', async () => {
+    // A real 1x1 PNG through the real endpoint (no Cloudinary config in
+    // tests, so the local /uploads URL comes back).
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=', 'base64');
+    const uploaded = await buyerCtx.agent.post('/api/messages/upload')
+      .set('X-CSRF-Token', buyerCtx.csrfToken)
+      .attach('image', png, 'photo.png');
+    expect(uploaded.status).toBe(201);
+    expect(uploaded.body.url).toMatch(/^\/uploads\/[0-9a-f]{32}\.png$/);
+
+    // Image-only message: no text needed.
+    const photoOnly = await buyerCtx.agent.post('/api/messages')
+      .set('X-CSRF-Token', buyerCtx.csrfToken)
+      .send({ receiver: sellerId, product: productId, image: uploaded.body.url });
+    expect(photoOnly.status).toBe(201);
+    expect(photoOnly.body.data.image).toBe(uploaded.body.url);
+
+    // Text + photo together.
+    const both = await buyerCtx.agent.post('/api/messages')
+      .set('X-CSRF-Token', buyerCtx.csrfToken)
+      .send({ receiver: sellerId, product: productId, content: 'Here is the photo', image: uploaded.body.url });
+    expect(both.status).toBe(201);
+    expect(both.body.data.content).toBe('Here is the photo');
+    expect(both.body.data.image).toBe(uploaded.body.url);
+
+    // Neither text nor photo.
+    const empty = await buyerCtx.agent.post('/api/messages')
+      .set('X-CSRF-Token', buyerCtx.csrfToken)
+      .send({ receiver: sellerId, product: productId });
+    expect(empty.status).toBe(400);
+
+    // An arbitrary user-supplied URL is never trusted as a message image.
+    const spoofed = await buyerCtx.agent.post('/api/messages')
+      .set('X-CSRF-Token', buyerCtx.csrfToken)
+      .send({ receiver: sellerId, product: productId, content: 'Look', image: 'https://evil.example/x.jpg' });
+    expect(spoofed.status).toBe(400);
+
+    // A non-image upload is rejected by the multer file filter.
+    const notImage = await buyerCtx.agent.post('/api/messages/upload')
+      .set('X-CSRF-Token', buyerCtx.csrfToken)
+      .attach('image', Buffer.from('not an image'), 'note.txt');
+    expect(notImage.status).toBe(400);
+
+    // The seller-reply guard still applies to photo messages: on a fresh
+    // listing the seller has never been contacted about, they cannot
+    // start the conversation with a photo.
+    const [freshProductId] = await seedProducts(sellerCtx.agent, sellerCtx.csrfToken, sellerCtx, 1);
+    const sellerFirst = await sellerCtx.agent.post('/api/messages')
+      .set('X-CSRF-Token', sellerCtx.csrfToken)
+      .send({ receiver: buyer.id, product: freshProductId, image: uploaded.body.url });
+    expect(sellerFirst.status).toBe(403);
+    expect(sellerFirst.body.message).toBe('Only reply to a student who has contacted you about this listing');
+
+    // The uploaded file lives under backend/uploads — remove it so the
+    // test run leaves the tree clean.
+    await rm(path.join(process.cwd(), 'uploads', uploaded.body.url.split('/').pop()), { force: true });
+  });
 });
 
 describe('error handling', () => {

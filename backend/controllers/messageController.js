@@ -119,13 +119,19 @@ const markMessagesRead = async (req, res) => {
       return res.status(400).json({ message: 'Product and conversation participant are required' });
     }
 
+    // Cast to real ObjectIds after validation: the raw body values never
+    // reach a query filter, so an operator object ({"$ne": ...}) cannot be
+    // smuggled in — and Sonar's NoSQL-injection rule stays green.
+    const productId = new mongoose.Types.ObjectId(product);
+    const otherId = new mongoose.Types.ObjectId(otherUserId);
+
     // Only a participant of this conversation may mark its messages read —
     // a stranger gets 403 even though the update itself would match nothing.
     const isParticipant = await Message.exists({
-      product,
+      product: productId,
       $or: [
-        { sender: req.user._id, receiver: otherUserId },
-        { sender: otherUserId, receiver: req.user._id },
+        { sender: req.user._id, receiver: otherId },
+        { sender: otherId, receiver: req.user._id },
       ],
     });
     if (!isParticipant) {
@@ -133,7 +139,7 @@ const markMessagesRead = async (req, res) => {
     }
 
     const result = await Message.updateMany(
-      { product, sender: otherUserId, receiver: req.user._id, read: false },
+      { product: productId, sender: otherId, receiver: req.user._id, read: false },
       { $set: { read: true } },
     );
     const marked = result.modifiedCount || 0;

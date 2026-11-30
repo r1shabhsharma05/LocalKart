@@ -81,7 +81,7 @@ const notifyReceiverByEmail = async (io, { senderName, senderId, receiverId, pro
     });
     if (unread !== 1) return false;
     const receiver = await User.findById(receiverId).select('email');
-    if (!receiver || !receiver.email) return false;
+    if (!receiver?.email) return false;
     const frontendOrigin = (process.env.FRONTEND_URL || '').split(',')[0].trim();
     const chatPath = `/messages/${productId}/${senderId}`;
     const chatLink = frontendOrigin ? `${frontendOrigin.replace(/\/$/, '')}${chatPath}` : chatPath;
@@ -93,7 +93,9 @@ const notifyReceiverByEmail = async (io, { senderName, senderId, receiverId, pro
     });
     return true;
   } catch (error) {
-    console.error('Message email alert failed (message itself was sent):', error.message);
+    // Strip line breaks: the Brevo error detail can carry server text,
+    // and a newline in a log line is a log-injection hole (Sonar S5145).
+    console.error('Message email alert failed (message itself was sent):', String(error.message || error).replace(/[\r\n]+/g, ' '));
     return false;
   }
 };

@@ -4,20 +4,15 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import request from 'supertest';
 import mongoose from 'mongoose';
-import { MongoMemoryServer } from 'mongodb-memory-server';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { rm } from 'node:fs/promises';
 import http from 'node:http';
-import os from 'node:os';
 import path from 'node:path';
 import { io as ioClient } from 'socket.io-client';
+import {
+  agentFor, createBrevoStub, registerAndVerify, setupTestEnv, startTestDb, stopTestDb,
+} from './testHelpers';
 
-process.env.JWT_SECRET = 'test-secret-that-is-at-least-32-bytes-long!';
-process.env.BREVO_API_KEY = 'test-brevo-key';
-process.env.BREVO_FROM = 'test@localkart.test';
-process.env.NODE_ENV = 'test';
-// Live parity: Render sets CAMPUS_NAME=GLA, so listings store college "GLA"
-// while signup accepts "GLA University". Messaging must accept both.
-process.env.CAMPUS_NAME = 'GLA';
+setupTestEnv();
 
 let mongo;
 let mongoDbPath;
@@ -26,63 +21,16 @@ const sentCodes = [];
 const sentEmails = [];
 const realFetch = global.fetch;
 
-const captureBrevoCode = async (url, options) => {
-  if (String(url).includes('api.brevo.com')) {
-    const body = JSON.parse(options.body);
-    sentEmails.push({ to: body.to?.[0]?.email, subject: body.subject, text: body.textContent });
-    // Only OTP mail carries a code: a chat-alert body holds ObjectIds
-    // and user text, which could contain a stray 6-digit run that would
-    // poison the code the register helper reads back.
-    if (/verification code|password/i.test(body.subject || '')) {
-      const match = /(\d{6})/.exec(body.textContent || '');
-      if (match) sentCodes.push(match[1]);
-    }
-    return { ok: true, status: 201, text: async () => '{}', json: async () => ({}) };
-  }
-  return realFetch(url, options);
-};
-
 beforeAll(async () => {
-  global.fetch = captureBrevoCode;
-  // Explicit dbPath so afterAll can remove it even if create() throws:
-  // the default /tmp path leaked ~200MB per failed run and filled this
-  // VM's 512MB /tmp until mongod itself failed with fassert().
-  mongoDbPath = await mkdtemp(path.join(os.tmpdir(), 'localkart-mongo-'));
-  mongo = await MongoMemoryServer.create({ instance: { dbPath: mongoDbPath } });
-  process.env.MONGO_URI = mongo.getUri();
-  await mongoose.connect(process.env.MONGO_URI);
+  global.fetch = createBrevoStub(sentCodes, sentEmails, realFetch);
+  ({ mongo, mongoDbPath } = await startTestDb());
   ({ default: app } = await import('../app'));
 }, 120000);
 
 afterAll(async () => {
   global.fetch = realFetch;
-  if (mongo) {
-    await mongoose.disconnect().catch(() => {});
-    await mongo.stop().catch(() => {});
-  }
-  if (mongoDbPath) await rm(mongoDbPath, { recursive: true, force: true }).catch(() => {});
+  await stopTestDb(mongo, mongoDbPath);
 });
-
-// One agent per user: cookies (session + CSRF) persist across its requests.
-const agentFor = async () => {
-  const agent = request.agent(app);
-  const csrf = await agent.get('/api/auth/csrf-token');
-  return { agent, csrfToken: csrf.body.token };
-};
-
-const registerAndVerify = async (agent, csrfToken, email) => {
-  const res = await agent.post('/api/auth/register')
-    .set('X-CSRF-Token', csrfToken)
-    .send({ name: 'Test Seller', email, password: 'Password@123', college: 'GLA University' });
-  expect(res.status).toBe(200);
-  const code = sentCodes[sentCodes.length - 1];
-  expect(code).toMatch(/^\d{6}$/);
-  const verified = await agent.post('/api/auth/verify-email')
-    .set('X-CSRF-Token', csrfToken)
-    .send({ email, code });
-  expect(verified.status).toBe(201);
-  return verified.body.user;
-};
 
 const seedProducts = async (agent, csrfToken, sellerId, count) => {
   const ids = [];
@@ -112,7 +60,7 @@ describe('health', () => {
 
 describe('auth', () => {
   it('rejects signup with a weak password', async () => {
-    const { agent, csrfToken } = await agentFor();
+    const { agent, csrfToken } = await agentFor(app);
     const res = await agent.post('/api/auth/register')
       .set('X-CSRF-Token', csrfToken)
       .send({ name: 'Weak', email: 'weak@localkart.test', password: 'short', college: 'GLA University' });
@@ -126,8 +74,8 @@ describe('auth', () => {
   });
 
   it('registers, verifies the emailed OTP, then logs in', async () => {
-    const { agent, csrfToken } = await agentFor();
-    const user = await registerAndVerify(agent, csrfToken, 'seller@localkart.test');
+    const { agent, csrfToken } = await agentFor(app);
+    const user = await registerAndVerify(agent, csrfToken, 'seller@localkart.test', sentCodes, 'Test Seller');
     expect(user.email).toBe('seller@localkart.test');
     const login = await agent.post('/api/auth/login')
       .set('X-CSRF-Token', csrfToken)
@@ -136,7 +84,7 @@ describe('auth', () => {
   });
 
   it('rejects a wrong OTP with 400 and locks out after 5 wrong codes with 429', async () => {
-    const { agent, csrfToken } = await agentFor();
+    const { agent, csrfToken } = await agentFor(app);
     const res = await agent.post('/api/auth/register')
       .set('X-CSRF-Token', csrfToken)
       .send({ name: 'Wrong Otp', email: 'wrongotp@localkart.test', password: 'Password@123', college: 'GLA University' });
@@ -169,10 +117,10 @@ describe('products', () => {
   });
 
   beforeAll(async () => {
-    const ctx = await agentFor();
+    const ctx = await agentFor(app);
     seller = ctx;
     csrfToken = ctx.csrfToken;
-    await registerAndVerify(ctx.agent, csrfToken, 'shop@localkart.test');
+    await registerAndVerify(ctx.agent, csrfToken, 'shop@localkart.test', sentCodes, 'Test Seller');
     ids = await seedProducts(ctx.agent, csrfToken, seller, 5);
   });
 
@@ -213,8 +161,8 @@ describe('products', () => {
   });
 
   it('runs the sell flow: message, purchase request, seller confirms sold', async () => {
-    const buyerCtx = await agentFor();
-    await registerAndVerify(buyerCtx.agent, buyerCtx.csrfToken, 'buyer@localkart.test');
+    const buyerCtx = await agentFor(app);
+    await registerAndVerify(buyerCtx.agent, buyerCtx.csrfToken, 'buyer@localkart.test', sentCodes, 'Test Seller');
     const productId = ids[0];
     const listing = await request(app).get(`/api/products/${productId}`);
     const sellerId = listing.body.seller._id;
@@ -244,13 +192,13 @@ describe('messages', () => {
   let sellerId;
 
   beforeAll(async () => {
-    sellerCtx = await agentFor();
-    await registerAndVerify(sellerCtx.agent, sellerCtx.csrfToken, 'msgseller@localkart.test');
+    sellerCtx = await agentFor(app);
+    await registerAndVerify(sellerCtx.agent, sellerCtx.csrfToken, 'msgseller@localkart.test', sentCodes, 'Test Seller');
     [productId] = await seedProducts(sellerCtx.agent, sellerCtx.csrfToken, sellerCtx, 1);
     const listing = await request(app).get(`/api/products/${productId}`);
     sellerId = listing.body.seller._id;
-    buyerCtx = await agentFor();
-    buyer = await registerAndVerify(buyerCtx.agent, buyerCtx.csrfToken, 'msgbuyer@localkart.test');
+    buyerCtx = await agentFor(app);
+    buyer = await registerAndVerify(buyerCtx.agent, buyerCtx.csrfToken, 'msgbuyer@localkart.test', sentCodes, 'Test Seller');
   });
 
   it('requires login to list messages', async () => {
@@ -271,8 +219,8 @@ describe('messages', () => {
   });
 
   it('still blocks a buyer from a genuinely different campus', async () => {
-    const outsiderCtx = await agentFor();
-    await registerAndVerify(outsiderCtx.agent, outsiderCtx.csrfToken, 'outsider@localkart.test');
+    const outsiderCtx = await agentFor(app);
+    await registerAndVerify(outsiderCtx.agent, outsiderCtx.csrfToken, 'outsider@localkart.test', sentCodes, 'Test Seller');
     await mongoose.model('User').updateOne({ email: 'outsider@localkart.test' }, { college: 'ABC Institute' });
     const res = await outsiderCtx.agent.post('/api/messages')
       .set('X-CSRF-Token', outsiderCtx.csrfToken)
@@ -309,8 +257,8 @@ describe('messages', () => {
     expect(again.body.marked).toBe(0);
 
     // A stranger who is not part of this conversation cannot mark it.
-    const strangerCtx = await agentFor();
-    await registerAndVerify(strangerCtx.agent, strangerCtx.csrfToken, 'readstranger@localkart.test');
+    const strangerCtx = await agentFor(app);
+    await registerAndVerify(strangerCtx.agent, strangerCtx.csrfToken, 'readstranger@localkart.test', sentCodes, 'Test Seller');
     const denied = await strangerCtx.agent.post('/api/messages/read')
       .set('X-CSRF-Token', strangerCtx.csrfToken)
       .send({ product: productId, with: buyer.id });
@@ -500,7 +448,7 @@ describe('realtime messages', () => {
   // Registers a user and returns the agent plus its raw session cookie,
   // which a socket.io-client passes on the handshake like a browser would.
   const connectAs = async (email) => {
-    const { agent, csrfToken } = await agentFor();
+    const { agent, csrfToken } = await agentFor(app);
     const reg = await agent.post('/api/auth/register')
       .set('X-CSRF-Token', csrfToken)
       .send({ name: 'Realtime User', email, password: 'Password@123', college: 'GLA University' });
@@ -646,7 +594,7 @@ describe('realtime messages', () => {
         .send({ receiver: seller.user.id, product: productId, content: 'Brevo is down, message must still send' });
       expect(sent.status).toBe(201);
     } finally {
-      global.fetch = captureBrevoCode;
+      global.fetch = createBrevoStub(sentCodes, sentEmails, realFetch);
     }
   }, 15000);
 });

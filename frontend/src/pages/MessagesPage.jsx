@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import api from '../api/axios';
 import { getSocket } from '../api/socket';
@@ -91,12 +91,23 @@ export default function MessagesPage() {
       loadMessages();
     };
     const onDisconnect = () => setSocketLive(false);
+    // The other side read my messages — flip my ticks to read, live.
+    const onRead = (payload) => {
+      if (!productId || getId(payload.product) !== productId) return;
+      setMessages((current) => current.map((message) => (
+        getId(message.sender) === getId(user) && getId(message.receiver) === getId(payload.reader)
+          ? { ...message, read: true }
+          : message
+      )));
+    };
     socket.on('message:new', onMessage);
+    socket.on('message:read', onRead);
     socket.on('connect', onConnect);
     socket.on('disconnect', onDisconnect);
     if (socket.connected) setSocketLive(true);
     return () => {
       socket.off('message:new', onMessage);
+      socket.off('message:read', onRead);
       socket.off('connect', onConnect);
       socket.off('disconnect', onDisconnect);
     };
@@ -118,6 +129,32 @@ export default function MessagesPage() {
   const currentUserId = getId(user);
   const isSeller = currentUserId === getId(product?.seller);
   const canReply = !isSeller || messages.length > 0;
+
+  // The other side of this conversation: from the URL, or from the first
+  // message once it loads (same derivation as the reply receiver below).
+  const otherId = useMemo(() => {
+    if (otherUserId) return otherUserId;
+    const first = messages[0];
+    if (!first) return '';
+    return getId(first.sender) === currentUserId ? getId(first.receiver) : getId(first.sender);
+  }, [otherUserId, messages, currentUserId]);
+
+  // Read receipts: whenever unread messages from the other side are
+  // on screen, mark them read. The key guard stops repeat calls for the
+  // same unread set; a new incoming message changes the key.
+  const lastMarkedRef = useRef('');
+  useEffect(() => {
+    if (!productId || !otherId) return undefined;
+    const unread = messages.filter((message) => (
+      getId(message.sender) === otherId && getId(message.receiver) === currentUserId && !message.read
+    ));
+    if (!unread.length) return undefined;
+    const key = unread.map((message) => getId(message)).sort().join(',');
+    if (lastMarkedRef.current === key) return undefined;
+    lastMarkedRef.current = key;
+    api.post('/messages/read', { product: productId, with: otherId }).catch(() => {});
+    return undefined;
+  }, [messages, productId, otherId, currentUserId]);
 
   const handleSubmit = async (event) => {
     event.preventDefault();
@@ -200,7 +237,14 @@ export default function MessagesPage() {
               <div className={`chat-message${isMine ? ' mine' : ''}`} key={message._id}>
                 <span>{isMine ? 'You' : message.sender?.name || 'Campus student'}</span>
                 <p>{message.content}</p>
-                <time>{new Date(message.createdAt).toLocaleString()}</time>
+                <time>
+                  {new Date(message.createdAt).toLocaleString()}
+                  {isMine && (
+                    <span className={`read-ticks${message.read ? ' read' : ''}`}>
+                      {' '}{message.read ? '✓✓' : '✓'}
+                    </span>
+                  )}
+                </time>
               </div>
             );
           })}

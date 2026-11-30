@@ -226,6 +226,26 @@ describe('products', () => {
 });
 
 describe('messages', () => {
+  // One shared seller + buyer + listing for this block: the auth
+  // mutation limiter allows 30 auth mutations per 15 min per IP, and
+  // every register+verify pair costs two — registering fresh users in
+  // every test pushed the suite past it (realtime tests got 429).
+  let sellerCtx;
+  let buyerCtx;
+  let buyer;
+  let productId;
+  let sellerId;
+
+  beforeAll(async () => {
+    sellerCtx = await agentFor();
+    await registerAndVerify(sellerCtx.agent, sellerCtx.csrfToken, 'msgseller@localkart.test');
+    [productId] = await seedProducts(sellerCtx.agent, sellerCtx.csrfToken, sellerCtx, 1);
+    const listing = await request(app).get(`/api/products/${productId}`);
+    sellerId = listing.body.seller._id;
+    buyerCtx = await agentFor();
+    buyer = await registerAndVerify(buyerCtx.agent, buyerCtx.csrfToken, 'msgbuyer@localkart.test');
+  });
+
   it('requires login to list messages', async () => {
     const res = await request(app).get('/api/messages');
     expect(res.status).toBe(401);
@@ -235,32 +255,65 @@ describe('messages', () => {
     // Regression: signup accepts "GLA University" but listings store
     // college "GLA" (CAMPUS_NAME). Strict equality in sendMessage
     // rejected this with 403 "Messaging is limited to your campus marketplace".
-    const sellerCtx = await agentFor();
-    await registerAndVerify(sellerCtx.agent, sellerCtx.csrfToken, 'msgseller@localkart.test');
-    const [productId] = await seedProducts(sellerCtx.agent, sellerCtx.csrfToken, sellerCtx, 1);
     const listing = await request(app).get(`/api/products/${productId}`);
     expect(listing.body.college).toBe('GLA');
-    const buyerCtx = await agentFor();
-    await registerAndVerify(buyerCtx.agent, buyerCtx.csrfToken, 'msgbuyer@localkart.test');
     const res = await buyerCtx.agent.post('/api/messages')
       .set('X-CSRF-Token', buyerCtx.csrfToken)
-      .send({ receiver: listing.body.seller._id, product: productId, content: 'Hi, is this still available?' });
+      .send({ receiver: sellerId, product: productId, content: 'Hi, is this still available?' });
     expect(res.status).toBe(201);
   });
 
   it('still blocks a buyer from a genuinely different campus', async () => {
-    const sellerCtx = await agentFor();
-    await registerAndVerify(sellerCtx.agent, sellerCtx.csrfToken, 'msgseller2@localkart.test');
-    const [productId] = await seedProducts(sellerCtx.agent, sellerCtx.csrfToken, sellerCtx, 1);
-    const listing = await request(app).get(`/api/products/${productId}`);
-    const buyerCtx = await agentFor();
-    await registerAndVerify(buyerCtx.agent, buyerCtx.csrfToken, 'outsider@localkart.test');
+    const outsiderCtx = await agentFor();
+    await registerAndVerify(outsiderCtx.agent, outsiderCtx.csrfToken, 'outsider@localkart.test');
     await mongoose.model('User').updateOne({ email: 'outsider@localkart.test' }, { college: 'ABC Institute' });
-    const res = await buyerCtx.agent.post('/api/messages')
-      .set('X-CSRF-Token', buyerCtx.csrfToken)
-      .send({ receiver: listing.body.seller._id, product: productId, content: 'Hi from another campus' });
+    const res = await outsiderCtx.agent.post('/api/messages')
+      .set('X-CSRF-Token', outsiderCtx.csrfToken)
+      .send({ receiver: sellerId, product: productId, content: 'Hi from another campus' });
     expect(res.status).toBe(403);
     expect(res.body.message).toBe('Messaging is limited to your campus marketplace');
+  });
+
+  it('marks a conversation read for the recipient, and only for a participant', async () => {
+    const sent = await buyerCtx.agent.post('/api/messages')
+      .set('X-CSRF-Token', buyerCtx.csrfToken)
+      .send({ receiver: sellerId, product: productId, content: 'Hi, still available?' });
+    expect(sent.status).toBe(201);
+    expect(sent.body.data.read).toBe(false);
+
+    // The recipient (seller) marks the conversation read. The count is
+    // however many buyer messages are still unread — the earlier test in
+    // this block already sent one on the same shared listing.
+    const before = await sellerCtx.agent.get(`/api/messages?product=${productId}`);
+    const unreadCount = before.body.filter((message) => !message.read).length;
+    expect(unreadCount).toBeGreaterThanOrEqual(1);
+    const marked = await sellerCtx.agent.post('/api/messages/read')
+      .set('X-CSRF-Token', sellerCtx.csrfToken)
+      .send({ product: productId, with: buyer.id });
+    expect(marked.status).toBe(200);
+    expect(marked.body.marked).toBe(unreadCount);
+    const after = await sellerCtx.agent.get(`/api/messages?product=${productId}`);
+    expect(after.body.every((message) => message.read)).toBe(true);
+    // Marking again marks nothing — idempotent.
+    const again = await sellerCtx.agent.post('/api/messages/read')
+      .set('X-CSRF-Token', sellerCtx.csrfToken)
+      .send({ product: productId, with: buyer.id });
+    expect(again.status).toBe(200);
+    expect(again.body.marked).toBe(0);
+
+    // A stranger who is not part of this conversation cannot mark it.
+    const strangerCtx = await agentFor();
+    await registerAndVerify(strangerCtx.agent, strangerCtx.csrfToken, 'readstranger@localkart.test');
+    const denied = await strangerCtx.agent.post('/api/messages/read')
+      .set('X-CSRF-Token', strangerCtx.csrfToken)
+      .send({ product: productId, with: buyer.id });
+    expect(denied.status).toBe(403);
+
+    // Invalid ids are rejected.
+    const bad = await sellerCtx.agent.post('/api/messages/read')
+      .set('X-CSRF-Token', sellerCtx.csrfToken)
+      .send({ product: productId, with: 'not-an-id' });
+    expect(bad.status).toBe(400);
   });
 });
 
@@ -277,6 +330,12 @@ describe('realtime messages', () => {
   let httpServer;
   let socketUrl;
   let createSocketServer;
+  // Shared users + listing: the auth mutation limiter allows 30 auth
+  // mutations per 15 min per IP, and every register+verify pair costs
+  // two — registering fresh users per test pushed the suite past it.
+  let seller;
+  let buyer;
+  let productId;
 
   beforeAll(async () => {
     ({ createSocketServer } = await import('../socket'));
@@ -284,6 +343,9 @@ describe('realtime messages', () => {
     app.set('socketIo', createSocketServer(httpServer));
     await new Promise((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
     socketUrl = `http://127.0.0.1:${httpServer.address().port}`;
+    seller = await connectAs('rt-seller@localkart.test');
+    buyer = await connectAs('rt-buyer@localkart.test');
+    [productId] = await seedProducts(seller.agent, seller.csrfToken, seller.user, 1);
   });
 
   afterAll(async () => {
@@ -324,9 +386,6 @@ describe('realtime messages', () => {
   }, 15000);
 
   it('delivers a new message to the receiver socket the moment it is sent', async () => {
-    const seller = await connectAs('rt-seller@localkart.test');
-    const buyer = await connectAs('rt-buyer@localkart.test');
-    const [productId] = await seedProducts(seller.agent, seller.csrfToken, seller.user, 1);
     const listing = await request(app).get(`/api/products/${productId}`);
     const sellerSocket = ioClient(socketUrl, {
       reconnection: false,
@@ -342,5 +401,36 @@ describe('realtime messages', () => {
     expect(message.content).toBe('Realtime hello');
     expect(String(message.product?._id || message.product)).toBe(productId);
     sellerSocket.disconnect();
+  }, 15000);
+
+  it('tells the sender live when the recipient reads the chat', async () => {
+    const listing = await request(app).get(`/api/products/${productId}`);
+    const buyerSocket = ioClient(socketUrl, {
+      reconnection: false,
+      extraHeaders: { Cookie: buyer.cookie },
+    });
+    try {
+      await waitFor(buyerSocket, 'connect');
+      const readEvent = waitFor(buyerSocket, 'message:read');
+      const sent = await buyer.agent.post('/api/messages')
+        .set('X-CSRF-Token', buyer.csrfToken)
+        .send({ receiver: listing.body.seller._id, product: productId, content: 'Read receipt hello' });
+      expect(sent.status).toBe(201);
+      // However many buyer messages are still unread (the delivery test
+      // already sent one on this shared listing) is how many get marked.
+      const before = await seller.agent.get(`/api/messages?product=${productId}`);
+      const unreadCount = before.body.filter((message) => !message.read).length;
+      expect(unreadCount).toBeGreaterThanOrEqual(1);
+      const marked = await seller.agent.post('/api/messages/read')
+        .set('X-CSRF-Token', seller.csrfToken)
+        .send({ product: productId, with: buyer.user.id });
+      expect(marked.status).toBe(200);
+      expect(marked.body.marked).toBe(unreadCount);
+      const event = await readEvent;
+      expect(String(event.product)).toBe(productId);
+      expect(String(event.reader)).toBe(seller.user.id);
+    } finally {
+      buyerSocket.disconnect();
+    }
   }, 15000);
 });

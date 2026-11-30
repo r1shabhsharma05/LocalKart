@@ -1982,6 +1982,15 @@ a {
   text-align: right;
 }
 
+.read-ticks {
+  color: #8290a4;
+  font-weight: 700;
+}
+
+.read-ticks.read {
+  color: #2563eb;
+}
+
 .chat-empty {
   align-self: center;
   margin: auto;

@@ -74,6 +74,30 @@ const sendMessage = async (req, res) => {
   }
 };
 
+// Cursor pagination params: `limit` (default 50, max 100) + `before`
+// (a message _id — only older messages come back). Returns
+// { limit, beforeId } or { error } for a 400. Kept out of getMessages
+// so that function stays under Sonar's complexity limit.
+const parseMessagePage = (query) => {
+  let limit = 50;
+  if (query.limit !== undefined) {
+    limit = Number(query.limit);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+      return { error: 'Limit must be between 1 and 100' };
+    }
+  }
+  let beforeId = null;
+  if (query.before) {
+    if (!mongoose.isValidObjectId(query.before)) {
+      return { error: 'Invalid before cursor' };
+    }
+    // Cast after validation: the raw query value never reaches a
+    // filter, so an operator object cannot be smuggled in.
+    beforeId = new mongoose.Types.ObjectId(query.before);
+  }
+  return { limit, beforeId };
+};
+
 const getMessages = async (req, res) => {
   try {
     const filter = {
@@ -88,37 +112,21 @@ const getMessages = async (req, res) => {
     if (req.query.with && !mongoose.isValidObjectId(req.query.with)) {
       return res.status(400).json({ message: 'Invalid conversation participant' });
     }
-    if (req.query.product) filter.product = req.query.product;
+    // Cast after validation: the raw query values never reach a filter,
+    // so an operator object ({"$ne": ...}) cannot be smuggled in.
+    if (req.query.product) filter.product = new mongoose.Types.ObjectId(req.query.product);
     if (req.query.with) {
+      const otherId = new mongoose.Types.ObjectId(req.query.with);
       filter.$and = [{
         $or: [
-          { sender: req.user._id, receiver: req.query.with },
-          { sender: req.query.with, receiver: req.user._id },
+          { sender: req.user._id, receiver: otherId },
+          { sender: otherId, receiver: req.user._id },
         ],
       }];
     }
 
-    // Cursor pagination: `limit` (default 50, max 100) + `before` (a
-    // message _id — only older messages come back). The body stays a
-    // plain array so existing callers keep working; hasMore rides in
-    // the X-Has-More header. One extra row decides hasMore, so no
-    // second count query is needed.
-    let limit = 50;
-    if (req.query.limit !== undefined) {
-      limit = Number(req.query.limit);
-      if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
-        return res.status(400).json({ message: 'Limit must be between 1 and 100' });
-      }
-    }
-    let beforeId = null;
-    if (req.query.before) {
-      if (!mongoose.isValidObjectId(req.query.before)) {
-        return res.status(400).json({ message: 'Invalid before cursor' });
-      }
-      // Cast after validation: the raw query value never reaches a
-      // filter, so an operator object cannot be smuggled in.
-      beforeId = new mongoose.Types.ObjectId(req.query.before);
-    }
+    const { limit, beforeId, error } = parseMessagePage(req.query);
+    if (error) return res.status(400).json({ message: error });
     const pageFilter = beforeId ? { ...filter, _id: { $lt: beforeId } } : filter;
 
     // Newest-first from the DB (ObjectIds grow with insertion order),

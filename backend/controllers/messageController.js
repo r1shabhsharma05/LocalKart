@@ -163,8 +163,21 @@ const markMessagesRead = async (req, res) => {
   }
 };
 
+const getUnreadCount = async (req, res) => {
+  try {
+    // Scoped by construction: only messages addressed to the logged-in
+    // user, still unread. Nobody else's count can leak through this.
+    const unread = await Message.countDocuments({ receiver: req.user._id, read: false });
+    return res.status(200).json({ unread });
+  } catch (error) {
+    console.error('Unread count failed:', error);
+    return res.status(500).json({ message: 'Could not load unread count' });
+  }
+};
+
 module.exports = {
   sendMessage,
   getMessages,
   markMessagesRead,
+  getUnreadCount,
 };

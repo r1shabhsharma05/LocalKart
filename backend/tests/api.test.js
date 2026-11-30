@@ -315,6 +315,38 @@ describe('messages', () => {
       .send({ product: productId, with: 'not-an-id' });
     expect(bad.status).toBe(400);
   });
+
+  it('counts only the logged-in user\'s unread messages', async () => {
+    // The mark-read test above left the seller with nothing unread.
+    const sellerBefore = await sellerCtx.agent.get('/api/messages/unread-count');
+    expect(sellerBefore.status).toBe(200);
+    const buyerBefore = await buyerCtx.agent.get('/api/messages/unread-count');
+    expect(buyerBefore.status).toBe(200);
+
+    const sent = await buyerCtx.agent.post('/api/messages')
+      .set('X-CSRF-Token', buyerCtx.csrfToken)
+      .send({ receiver: sellerId, product: productId, content: 'One more question?' });
+    expect(sent.status).toBe(201);
+
+    // Only the receiver's count moves; the sender's does not.
+    const sellerAfter = await sellerCtx.agent.get('/api/messages/unread-count');
+    expect(sellerAfter.body.unread).toBe(sellerBefore.body.unread + 1);
+    const buyerAfter = await buyerCtx.agent.get('/api/messages/unread-count');
+    expect(buyerAfter.body.unread).toBe(buyerBefore.body.unread);
+
+    // Read messages stop counting: marking read drops it back.
+    const marked = await sellerCtx.agent.post('/api/messages/read')
+      .set('X-CSRF-Token', sellerCtx.csrfToken)
+      .send({ product: productId, with: buyer.id });
+    expect(marked.status).toBe(200);
+    const sellerCleared = await sellerCtx.agent.get('/api/messages/unread-count');
+    expect(sellerCleared.body.unread).toBe(sellerBefore.body.unread);
+  });
+
+  it('requires login for the unread count', async () => {
+    const res = await request(app).get('/api/messages/unread-count');
+    expect(res.status).toBe(401);
+  });
 });
 
 describe('error handling', () => {

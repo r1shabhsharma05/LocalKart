@@ -75,7 +75,7 @@ LocalKart is a **full-stack campus marketplace** where students buy and sell pre
 ### 💬 Buying & Selling
 - **List an item** — up to 5 photos per listing (Cloudinary is the production path when `CLOUDINARY_*` is set — every live photo is a `res.cloudinary.com` URL; local `/uploads` is the fallback when Cloudinary is not configured)
 - **Manage listings** — toggle live/sold state from the dashboard
-- **Buyer–seller chat** — buyers sign in to message the student seller; new messages arrive instantly over Socket.io (same JWT-cookie session as REST, no unauthenticated sockets) while the chat is open; the old 5s poll is only the fallback if the socket drops. Opening a chat marks the other side's messages read, and the sender's ticks flip from ✓ sent to ✓✓ read live over the socket
+- **Buyer–seller chat** — buyers sign in to message the student seller; new messages arrive instantly over Socket.io (same JWT-cookie session as REST, no unauthenticated sockets) while the chat is open; the old 5s poll is only the fallback if the socket drops. Opening a chat marks the other side's messages read, and the sender's ticks flip from ✓ sent to ✓✓ read live over the socket. The navbar shows an unread-message badge on Messages (with a dot on the profile avatar), fed by `GET /api/messages/unread-count` and updated live over the socket.
 - **Sale flow** — buyer sends an "I bought this item" request → seller confirms from their dashboard → LocalKart marks it sold and notifies the buyer in chat
 - **Safe handover** — agree on payment and a safe campus handover directly; LocalKart does not process online payments or provide delivery
 

@@ -1991,6 +1991,29 @@ a {
   color: #2563eb;
 }
 
+.unread-badge {
+  margin-left: 8px;
+  min-width: 20px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--primary);
+  color: #fff;
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-align: center;
+}
+
+.profile-unread-dot {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--primary);
+  border: 2px solid #fff;
+}
+
 .chat-empty {
   align-self: center;
   margin: auto;
@@ -2151,6 +2174,7 @@ a {
 }
 
 .profile-trigger {
+  position: relative;
   display: grid;
   width: 46px;
   height: 46px;

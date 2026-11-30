@@ -331,7 +331,7 @@ export default function MessagesPage() {
                 <span>{isMine ? 'You' : message.sender?.name || 'Campus student'}</span>
                 {message.image && (
                   <a href={getAssetUrl(message.image)} target="_blank" rel="noreferrer">
-                    <img src={getAssetUrl(message.image)} alt="Photo shared in chat" className="chat-image" />
+                    <img src={getAssetUrl(message.image)} alt="Shared in chat" className="chat-image" />
                   </a>
                 )}
                 {message.content ? <p>{message.content}</p> : null}
@@ -364,7 +364,7 @@ export default function MessagesPage() {
             </button>
             {imagePreview && (
               <span className="chat-image-preview">
-                <img src={imagePreview} alt="Photo to send" />
+                <img src={imagePreview} alt="Attachment preview" />
                 <button type="button" onClick={clearImage} aria-label="Remove photo">×</button>
               </span>
             )}

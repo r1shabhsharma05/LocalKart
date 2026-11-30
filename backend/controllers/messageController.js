@@ -44,23 +44,28 @@ const uploadChatImage = async (req, res) => {
   }
 };
 
+// Payload rules for a new message: valid ids, text OR a photo, text
+// length, and photos only from this server's own upload endpoint.
+// Kept out of sendMessage so its Cognitive Complexity stays under
+// Sonar's 15 — returns { text, hasImage } or { error } for a 400.
+const validateNewMessage = (body) => {
+  const { receiver, product, content, image } = body || {};
+  const text = typeof content === 'string' ? content.trim() : '';
+  const hasImage = typeof image === 'string' && image.trim().length > 0;
+  if (!mongoose.isValidObjectId(receiver) || !mongoose.isValidObjectId(product) || (!text && !hasImage)) {
+    return { error: 'Receiver, product and a message or photo are required' };
+  }
+  if (text.length > 2000) return { error: 'Messages must be 2,000 characters or fewer' };
+  if (hasImage && !isAllowedChatImageUrl(image)) return { error: 'Photos must be uploaded through the chat first' };
+  return { text, hasImage };
+};
+
 const sendMessage = async (req, res) => {
   try {
-    const { receiver, product, content, image } = req.body;
-    const text = typeof content === 'string' ? content.trim() : '';
-    const hasImage = typeof image === 'string' && image.trim().length > 0;
-
-    if (!mongoose.isValidObjectId(receiver) || !mongoose.isValidObjectId(product) || (!text && !hasImage)) {
-      return res.status(400).json({ message: 'Receiver, product and a message or photo are required' });
-    }
-
-    if (text.length > 2000) {
-      return res.status(400).json({ message: 'Messages must be 2,000 characters or fewer' });
-    }
-
-    if (hasImage && !isAllowedChatImageUrl(image)) {
-      return res.status(400).json({ message: 'Photos must be uploaded through the chat first' });
-    }
+    const { receiver, product, image } = req.body;
+    const validated = validateNewMessage(req.body);
+    if (validated.error) return res.status(400).json({ message: validated.error });
+    const { text, hasImage } = validated;
 
     const listing = await Product.findById(product);
     if (!listing) return res.status(404).json({ message: 'Product not found' });

@@ -246,7 +246,7 @@ export default function ProductPage() {
       </div>
       {similar.length > 0 && (
         <section className="similar-section" aria-label="Similar listings">
-          <h2>Similar listings</h2>
+          <div className="section-heading"><h2>Similar listings</h2></div>
           <div className="product-grid">
             {similar.map((item) => (
               <ProductCard key={item._id} product={item} />
